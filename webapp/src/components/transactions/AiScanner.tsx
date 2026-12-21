@@ -100,7 +100,7 @@ export function AiScanner({ onComplete }: { onComplete?: () => void }) {
 
   const extractTextFromPdf = async (f: File): Promise<string> => {
     const arrayBuffer = await f.arrayBuffer();
-    const pdf = await pdfjsLib.getDocument(arrayBuffer).promise;
+    const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
     let fullText = "";
     for (let i = 1; i <= pdf.numPages; i++) {
       const page = await pdf.getPage(i);

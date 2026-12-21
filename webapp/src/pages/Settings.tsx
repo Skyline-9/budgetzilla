@@ -3,26 +3,28 @@ import {
   Cloud, 
   CloudOff, 
   Cpu,
-  Database, 
   Download, 
   FileSpreadsheet, 
   Moon, 
-  Palette, 
   RefreshCw, 
   Sun, 
   Trash2, 
   Upload,
-  HelpCircle,
   ChevronRight,
   ArrowRight,
   Receipt,
   Tags,
   Target,
-  Lightbulb
+  Lightbulb,
+  SlidersHorizontal,
+  ScanLine,
+  Archive,
+  LifeBuoy,
 } from "lucide-react";
 import { isWebGpuAvailable, ensureModelLoaded, isModelLoaded, type ModelStatus } from "@/services/webgpuInference";
 import type { InferenceBackend } from "@/services/localAiParser";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { formatDistanceStrict } from "date-fns";
 import { toast } from "sonner";
 import { GOOGLE_CLIENT_ID } from "@/api/config";
 import { useDriveStatusQuery, useSmartSyncMutation, driveQk } from "@/api/queries";
@@ -37,7 +39,25 @@ import { useConfirmDialog } from "@/hooks/useConfirmDialog";
 import { useTheme } from "@/providers/ThemeProvider";
 import { getCurrency, setCurrency } from "@/lib/format";
 import { clearAllData } from "@/db/schema";
+import { execSQL } from "@/db/sqlite";
 import { cn } from "@/lib/cn";
+import type { DriveStatus } from "@/types/drive";
+
+const settingsSections = ["preferences", "ai", "sync", "data", "help"];
+
+async function getDatabaseSize() {
+  const [[bytes]] = await execSQL(
+    "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()",
+  );
+  const size = Number(bytes);
+  const unit = size >= 1e9 ? "gigabyte" : size >= 1e6 ? "megabyte" : "kilobyte";
+  const divisor = size >= 1e9 ? 1e9 : size >= 1e6 ? 1e6 : 1e3;
+  return new Intl.NumberFormat(undefined, {
+    style: "unit",
+    unit,
+    maximumFractionDigits: 1,
+  }).format(size / divisor);
+}
 
 interface SettingsCardProps {
   title: string;
@@ -58,7 +78,7 @@ function SettingsCard({
         <h3 className="text-sm font-semibold tracking-tight text-foreground">{title}</h3>
         {description && <p className="text-xs text-muted-foreground mt-0.5">{description}</p>}
       </div>
-      <div className="overflow-hidden rounded-2xl border border-border/40 bg-card/25 backdrop-blur-md shadow-soft divide-y divide-border/20">
+      <div className="overflow-hidden rounded-xl border border-border/65 divide-y divide-border/50">
         {children}
       </div>
     </div>
@@ -67,8 +87,6 @@ function SettingsCard({
 
 interface SettingsRowProps {
   icon?: React.ReactNode;
-  iconBgColor?: string;
-  iconTextColor?: string;
   title: string;
   description?: string;
   children: React.ReactNode;
@@ -77,8 +95,6 @@ interface SettingsRowProps {
 
 function SettingsRow({
   icon,
-  iconBgColor = "bg-primary/10",
-  iconTextColor = "text-primary",
   title,
   description,
   children,
@@ -88,7 +104,7 @@ function SettingsRow({
     <div className={cn("flex flex-col sm:flex-row sm:items-center justify-between gap-4 px-5 py-4 transition-colors hover:bg-muted/5", className)}>
       <div className="flex items-start gap-4">
         {icon && (
-          <div className={cn("mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl", iconBgColor, iconTextColor)}>
+          <div className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center text-muted-foreground">
             {icon}
           </div>
         )}
@@ -104,9 +120,8 @@ function SettingsRow({
   );
 }
 
-function GoogleDriveSyncCard() {
+function GoogleDriveSyncCard({ status, isLoading }: { status?: DriveStatus; isLoading: boolean }) {
   const queryClient = useQueryClient();
-  const { data: status, isLoading } = useDriveStatusQuery();
   const { mutate: syncNow, isPending: isSyncing } = useSmartSyncMutation();
   const [isConnecting, setIsConnecting] = React.useState(false);
   const [isDisconnecting, setIsDisconnecting] = React.useState(false);
@@ -159,8 +174,6 @@ function GoogleDriveSyncCard() {
     <SettingsCard title="Cloud Sync" description="Keep your data backed up securely and synced across devices.">
       <SettingsRow
         icon={isConnected ? <Cloud className="h-4 w-4" /> : <CloudOff className="h-4 w-4" />}
-        iconBgColor={isConnected ? "bg-emerald-500/10" : "bg-muted/30"}
-        iconTextColor={isConnected ? "text-emerald-500" : "text-muted-foreground"}
         title="Google Drive Sync"
         description={
           isLoading
@@ -215,6 +228,22 @@ export function SettingsPage() {
   const { theme, toggleTheme } = useTheme();
   const queryClient = useQueryClient();
   const { confirm } = useConfirmDialog();
+  const { data: driveStatus, isLoading: isDriveLoading, isError: isDriveError } = useDriveStatusQuery();
+  const databaseSize = useQuery({
+    queryKey: ["settings", "databaseSize"],
+    queryFn: getDatabaseSize,
+    refetchInterval: 30_000,
+  });
+  const [now, setNow] = React.useState(() => Date.now());
+  const lastSync = driveStatus?.last_sync_at ? Date.parse(driveStatus.last_sync_at) : NaN;
+
+  React.useEffect(() => {
+    if (!Number.isFinite(lastSync)) return;
+    const updateTime = () => setNow(Date.now());
+    updateTime();
+    const interval = window.setInterval(updateTime, 30_000);
+    return () => window.clearInterval(interval);
+  }, [lastSync]);
   const [currency, setCurrencyState] = React.useState(() => getCurrency());
   const [isExporting, setIsExporting] = React.useState(false);
   const [isImporting, setIsImporting] = React.useState(false);
@@ -400,367 +429,360 @@ export function SettingsPage() {
     }
   };
 
-  // Local navigation and Intersection Observer
   const [activeSection, setActiveSection] = React.useState("preferences");
+  const navRef = React.useRef<HTMLElement>(null);
 
   React.useEffect(() => {
-    const sections = ["preferences", "sync", "ai", "data", "help"];
-    const observer = new IntersectionObserver(
-      (entries) => {
-        entries.forEach((entry) => {
-          if (entry.isIntersecting) {
-            setActiveSection(entry.target.id);
-          }
-        });
-      },
-      { rootMargin: "-20% 0px -60% 0px" }
-    );
+    const nav = navRef.current;
+    if (!nav) return;
+    const sections = settingsSections.map((id) => document.getElementById(id)).reverse();
+    const updateActiveSection = () => {
+      const edge = nav.getBoundingClientRect().bottom + 24;
+      const current = sections.find((section) => section && section.getBoundingClientRect().top <= edge);
+      setActiveSection(current?.id ?? "preferences");
+    };
 
-    sections.forEach((id) => {
-      const el = document.getElementById(id);
-      if (el) observer.observe(el);
-    });
-
-    return () => observer.disconnect();
+    updateActiveSection();
+    window.addEventListener("scroll", updateActiveSection, { passive: true });
+    window.addEventListener("resize", updateActiveSection);
+    return () => {
+      window.removeEventListener("scroll", updateActiveSection);
+      window.removeEventListener("resize", updateActiveSection);
+    };
   }, []);
 
+  React.useEffect(() => {
+    const nav = navRef.current;
+    const tab = nav?.querySelector('[aria-current="location"]');
+    if (!nav || !tab) return;
+    const viewport = nav.getBoundingClientRect();
+    const bounds = tab.getBoundingClientRect();
+    if (bounds.left < viewport.left) nav.scrollLeft += bounds.left - viewport.left;
+    if (bounds.right > viewport.right) nav.scrollLeft += bounds.right - viewport.right;
+  }, [activeSection]);
+
   const scrollToSection = (id: string) => {
-    const el = document.getElementById(id);
-    if (el) {
-      el.scrollIntoView({ behavior: "smooth", block: "start" });
-      setActiveSection(id);
-    }
+    const nav = navRef.current;
+    const section = document.getElementById(id);
+    if (!nav || !section) return;
+    const inset = parseFloat(getComputedStyle(nav).top) + nav.offsetHeight + 20;
+    window.scrollTo({ top: scrollY + section.getBoundingClientRect().top - inset, behavior: "instant" });
+    setActiveSection(id);
   };
 
-  const navItems = [
-    { id: "preferences", label: "Preferences", icon: <Palette className="h-4 w-4" /> },
-    { id: "sync", label: "Cloud Sync", icon: <Cloud className="h-4 w-4" /> },
-    { id: "ai", label: "AI Engine", icon: <Cpu className="h-4 w-4" /> },
-    { id: "data", label: "Data & Backup", icon: <Database className="h-4 w-4" /> },
-    { id: "help", label: "Help & Support", icon: <HelpCircle className="h-4 w-4" /> },
+  let syncStatus = "Off";
+  if (isDriveLoading) {
+    syncStatus = "Checking…";
+  } else if (isDriveError) {
+    syncStatus = "Unavailable";
+  } else if (driveStatus?.connected) {
+    syncStatus = "Never synced";
+    if (Number.isFinite(lastSync)) {
+      syncStatus = now - lastSync < 60_000
+        ? "Synced just now"
+        : `Synced ${formatDistanceStrict(lastSync, now, { addSuffix: true, roundingMethod: "floor" })}`;
+    }
+  }
+
+  const tabs = [
+    { id: "preferences", label: "Preferences", icon: SlidersHorizontal, status: theme === "dark" ? "Dark" : "Light" },
+    { id: "ai", label: "AI Engine", icon: ScanLine, status: inferenceBackend === "webgpu" ? "Gemma 4 E2B" : "Ollama" },
+    { id: "sync", label: "Sync", icon: RefreshCw, status: syncStatus },
+    { id: "data", label: "Data & Backup", icon: Archive, status: databaseSize.data ?? (databaseSize.isError ? "Unavailable" : undefined) },
+    { id: "help", label: "Help", icon: LifeBuoy },
   ];
 
   return (
-    <div className="space-y-8 pb-20">
-      <header className="space-y-1.5">
-        <div className="text-2xl font-semibold tracking-tight">Settings</div>
-        <div className="text-sm text-muted-foreground text-balance">
-          Manage your preferences, local database, and cloud synchronization.
-        </div>
+    <div className="settings-page mx-auto max-w-5xl pb-20">
+      <header className="space-y-1.5 pb-3 pt-1 sm:pb-4">
+        <h1 className="font-sans text-3xl font-semibold tracking-tight">Settings</h1>
+        <p className="text-sm text-muted-foreground">Preferences, local database, and sync.</p>
       </header>
 
-      {/* Mobile Sticky Pills Navigation */}
-      <nav className="md:hidden flex overflow-x-auto gap-2 pb-4 scrollbar-none sticky top-0 bg-background/80 backdrop-blur-md z-10 py-3 border-b border-border/20 -mx-3 px-3">
-        {navItems.map((item) => (
-          <button
-            key={item.id}
-            type="button"
-            onClick={() => scrollToSection(item.id)}
-            className={cn(
-              "flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap transition-all duration-200",
-              activeSection === item.id
-                ? "bg-primary text-primary-foreground shadow-sm shadow-primary/20 scale-[1.02]"
-                : "bg-card/40 border border-border/40 text-muted-foreground hover:bg-card/60 hover:text-foreground"
-            )}
-          >
-            {item.icon}
-            <span>{item.label}</span>
-          </button>
-        ))}
-      </nav>
-
-      {/* Desktop Split Layout */}
-      <div className="flex flex-col md:flex-row md:items-start gap-8 lg:gap-12">
-        {/* Sticky Local Nav Sidebar (desktop only) */}
-        <aside className="hidden md:block sticky top-24 shrink-0 w-48 lg:w-56 space-y-1.5">
-          <div className="text-[10px] font-bold text-muted-foreground/50 uppercase tracking-widest px-3 mb-2">Sections</div>
-          <nav className="space-y-1">
-            {navItems.map((item) => (
+      <nav
+        ref={navRef}
+        aria-label="Settings sections"
+        className="sticky top-[calc(var(--titlebar-height)+3.75rem+1px)] z-10 overflow-x-auto bg-background [scrollbar-width:thin]"
+      >
+        <ul className="flex w-max min-w-full items-stretch gap-5 border-b border-border/65 sm:gap-7">
+          {tabs.map(({ id, label, icon: Icon, status }) => (
+            <li key={id} className="flex shrink-0">
               <button
-                key={item.id}
                 type="button"
-                onClick={() => scrollToSection(item.id)}
+                aria-controls={id}
+                aria-current={activeSection === id ? "location" : undefined}
+                onClick={() => scrollToSection(id)}
                 className={cn(
-                  "w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold transition-all duration-200 text-left",
-                  "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
-                  activeSection === item.id
-                    ? "bg-primary/10 text-primary border-l-2 border-primary pl-2 shadow-sm shadow-primary/5 font-bold"
-                    : "text-muted-foreground hover:text-foreground hover:bg-muted/10 pl-3"
+                  "relative grid min-h-[58px] grid-cols-[auto_1fr] content-start items-center gap-x-2 gap-y-0.5 whitespace-nowrap px-1.5 pb-2.5 pt-2 text-left text-sm",
+                  "focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring",
+                  activeSection === id
+                    ? "font-semibold text-foreground after:absolute after:inset-x-0 after:bottom-0 after:h-0.5 after:bg-amber-600 dark:after:bg-amber-400"
+                    : "font-medium text-muted-foreground hover:text-foreground",
                 )}
               >
-                {item.icon}
-                <span>{item.label}</span>
+                <Icon className="size-3.5" aria-hidden="true" />
+                <span>{label}</span>
+                {status && <span className="col-start-2 max-w-36 truncate text-xs font-normal tabular-nums text-muted-foreground" title={status}>{status}</span>}
               </button>
-            ))}
-          </nav>
-        </aside>
+            </li>
+          ))}
+        </ul>
+      </nav>
 
-        {/* Settings Sections Container */}
-        <div className="flex-1 max-w-3xl space-y-12">
-          {/* Section: Preferences */}
-          <section id="preferences" className="scroll-mt-28">
-            <SettingsCard title="Preferences" description="Customize how Budgetzilla looks and formats information.">
-              {/* Theme Row */}
-              <SettingsRow
-                icon={theme === "dark" ? <Moon className="h-4 w-4" /> : <Sun className="h-4 w-4" />}
-                iconBgColor="bg-amber-500/10"
-                iconTextColor="text-amber-500"
-                title="Appearance"
-                description={theme === "dark" ? "Dark mode (OLED-ready deep blacks)" : "Light mode (Clean, bright interface)"}
+      <div className="space-y-10 pt-6">
+        {/* Section: Preferences */}
+        <section id="preferences">
+          <SettingsCard title="Preferences" description="Customize how Budgetzilla looks and formats information.">
+            {/* Theme Row */}
+            <SettingsRow
+              icon={theme === "dark" ? <Moon className="h-4 w-4" /> : <Sun className="h-4 w-4" />}
+              title="Appearance"
+              description={theme === "dark" ? "Dark mode (OLED-ready deep blacks)" : "Light mode (Clean, bright interface)"}
+            >
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-muted-foreground">{theme === "dark" ? "Dark" : "Light"}</span>
+                <Switch checked={theme === "dark"} onCheckedChange={() => toggleTheme()} />
+              </div>
+            </SettingsRow>
+
+            {/* Currency Row */}
+            <SettingsRow
+              icon={<span className="text-sm font-bold">$</span>}
+              title="Currency"
+              description="Display currency for all amounts across the app."
+            >
+              <Select
+                value={currency}
+                onValueChange={(v) => {
+                  setCurrencyState(v);
+                  setCurrency(v);
+                  toast.success("Currency saved");
+                }}
               >
-                <div className="flex items-center gap-2">
-                  <span className="text-xs text-muted-foreground">{theme === "dark" ? "Dark" : "Light"}</span>
-                  <Switch checked={theme === "dark"} onCheckedChange={() => toggleTheme()} />
-                </div>
-              </SettingsRow>
-              
-              {/* Currency Row */}
-              <SettingsRow
-                icon={<span className="text-sm font-bold">$</span>}
-                iconBgColor="bg-emerald-500/10"
-                iconTextColor="text-emerald-500"
-                title="Currency"
-                description="Display currency for all amounts across the app."
-              >
-                <Select
-                  value={currency}
-                  onValueChange={(v) => {
-                    setCurrencyState(v);
-                    setCurrency(v);
-                    toast.success("Currency saved");
-                  }}
-                >
-                  <SelectTrigger className="w-36 h-9 bg-background/40">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="USD">USD ($)</SelectItem>
-                    <SelectItem value="EUR">EUR (€)</SelectItem>
-                    <SelectItem value="GBP">GBP (£)</SelectItem>
-                    <SelectItem value="JPY">JPY (¥)</SelectItem>
-                    <SelectItem value="CAD">CAD ($)</SelectItem>
-                    <SelectItem value="AUD">AUD ($)</SelectItem>
-                  </SelectContent>
-                </Select>
-              </SettingsRow>
-            </SettingsCard>
-          </section>
+                <SelectTrigger className="w-36 h-9 bg-background/40">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="USD">USD ($)</SelectItem>
+                  <SelectItem value="EUR">EUR (€)</SelectItem>
+                  <SelectItem value="GBP">GBP (£)</SelectItem>
+                  <SelectItem value="JPY">JPY (¥)</SelectItem>
+                  <SelectItem value="CAD">CAD ($)</SelectItem>
+                  <SelectItem value="AUD">AUD ($)</SelectItem>
+                </SelectContent>
+              </Select>
+            </SettingsRow>
+          </SettingsCard>
+        </section>
 
-          {/* Section: Cloud Sync */}
-          <section id="sync" className="scroll-mt-28">
-            <GoogleDriveSyncCard />
-          </section>
+        {/* Section: AI Engine */}
+        <section id="ai">
+          <SettingsCard title="AI Engine" description="Configure how receipt scanning and other intelligence features are processed.">
+            <SettingsRow
+              icon={<Cpu className="h-4 w-4" />}
+              title="Inference Backend"
+              description="Choose how AI features like receipt scanning are powered."
+            >
+              <Select value={inferenceBackend} onValueChange={handleBackendChange}>
+                <SelectTrigger className="w-56 h-9 bg-background/40">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="webgpu" disabled={!webGpuSupported}>
+                    In-Browser (WebGPU) {!webGpuSupported && "— not supported"}
+                  </SelectItem>
+                  <SelectItem value="ollama">Ollama (External Local)</SelectItem>
+                </SelectContent>
+              </Select>
+            </SettingsRow>
 
-          {/* Section: AI Engine */}
-          <section id="ai" className="scroll-mt-28">
-            <SettingsCard title="AI Engine" description="Configure how receipt scanning and other intelligence features are processed.">
-              <SettingsRow
-                icon={<Cpu className="h-4 w-4" />}
-                iconBgColor="bg-violet-500/10"
-                iconTextColor="text-violet-500"
-                title="Inference Backend"
-                description="Choose how AI features like receipt scanning are powered."
-              >
-                <Select value={inferenceBackend} onValueChange={handleBackendChange}>
-                  <SelectTrigger className="w-56 h-9 bg-background/40">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="webgpu" disabled={!webGpuSupported}>
-                      In-Browser (WebGPU) {!webGpuSupported && "— not supported"}
-                    </SelectItem>
-                    <SelectItem value="ollama">Ollama (External Local)</SelectItem>
-                  </SelectContent>
-                </Select>
-              </SettingsRow>
-
-              {/* WebGPU Status and download progress row */}
-              {inferenceBackend === "webgpu" && (
-                <div className="px-5 py-4 bg-muted/5 border-t border-border/10 space-y-3">
-                  <div className="flex items-center justify-between gap-4">
-                    <div className="space-y-0.5">
-                      <div className="text-sm font-medium tracking-tight">Gemma 4 E2B Model</div>
-                      <div className="text-xs text-muted-foreground">
-                        ~1.2 GB file. Runs entirely in your browser using your GPU. Cached after downloading.
-                      </div>
-                    </div>
-                    <div>
-                      {modelStatus === "ready" ? (
-                        <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-500 bg-emerald-500/10 px-2.5 py-1 rounded-full">
-                          <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                          Ready
-                        </span>
-                      ) : modelStatus === "downloading" ? (
-                        <span className="text-xs font-semibold text-primary">{downloadProgress}%</span>
-                      ) : (
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          className="h-8 px-3"
-                          onClick={handlePreDownload}
-                        >
-                          <Download className="mr-1.5 h-3.5 w-3.5" />
-                          Download Model
-                        </Button>
-                      )}
-                    </div>
-                  </div>
-                  
-                  {modelStatus === "downloading" && (
-                    <div className="h-2 w-full overflow-hidden rounded-full bg-border/40" role="progressbar" aria-valuenow={downloadProgress} aria-valuemin={0} aria-valuemax={100}>
-                      <div
-                        className="h-full rounded-full bg-primary transition-all duration-300"
-                        style={{ width: `${downloadProgress}%` }}
-                      />
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* Ollama Configuration fields row */}
-              {inferenceBackend === "ollama" && (
-                <div className="px-5 py-5 bg-muted/5 border-t border-border/10">
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                    <div className="space-y-1.5">
-                      <Label className="text-xs font-semibold text-muted-foreground">Ollama Server URL</Label>
-                      <Input
-                        className="h-9 bg-background/20 border-border/40"
-                        defaultValue={localStorage.getItem("ollamaUrl") || "http://localhost:11434"}
-                        onBlur={(e) => {
-                          localStorage.setItem("ollamaUrl", e.target.value);
-                          toast.success("Ollama URL saved");
-                        }}
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label className="text-xs font-semibold text-muted-foreground">Model Name</Label>
-                      <Input
-                        className="h-9 bg-background/20 border-border/40"
-                        defaultValue={localStorage.getItem("ollamaModel") || "gemma4"}
-                        onBlur={(e) => {
-                          localStorage.setItem("ollamaModel", e.target.value);
-                          toast.success("Model saved");
-                        }}
-                      />
-                    </div>
-                  </div>
-                </div>
-              )}
-            </SettingsCard>
-          </section>
-
-          {/* Section: Data & Backup */}
-          <section id="data" className="scroll-mt-28">
-            <SettingsCard title="Data & Backup" description="Import data from other apps, export your transactions, or reset the app.">
-              {/* Export Row */}
-              <SettingsRow
-                icon={<Download className="h-4 w-4" />}
-                iconBgColor="bg-blue-500/10"
-                iconTextColor="text-blue-500"
-                title="Export Data"
-                description="Download your full transaction history to your device."
-              >
-                <div className="flex flex-wrap gap-2">
-                  <Button variant="secondary" size="sm" className="h-8 px-3" onClick={handleExportXLSX} disabled={isExporting}>
-                    <FileSpreadsheet className="mr-1.5 h-3.5 w-3.5" /> Excel
-                  </Button>
-                  <Button variant="secondary" size="sm" className="h-8 px-3" onClick={handleExportCSV} disabled={isExporting}>
-                    <Download className="mr-1.5 h-3.5 w-3.5" /> CSV
-                  </Button>
-                </div>
-              </SettingsRow>
-
-              {/* Import Row */}
-              <SettingsRow
-                icon={<Upload className="h-4 w-4" />}
-                iconBgColor="bg-indigo-500/10"
-                iconTextColor="text-indigo-500"
-                title="Import Data"
-                description="Import historical transactions from Excel or Cashew format."
-              >
-                <input ref={fileInputRef} type="file" accept=".csv" onChange={handleFileChange} className="hidden" />
-                <input ref={xlsxInputRef} type="file" accept=".xlsx" onChange={handleXLSXFileChange} className="hidden" />
-                <input ref={spreadsheetInputRef} type="file" accept=".csv" onChange={handleSpreadsheetFileChange} className="hidden" />
-                <div className="flex flex-wrap gap-2">
-                  <Button variant="secondary" size="sm" className="h-8 px-3" onClick={handleImportXLSXClick} disabled={isImportingXLSX}>
-                    Excel
-                  </Button>
-                  <Button variant="secondary" size="sm" className="h-8 px-3" onClick={handleImportClick} disabled={isImporting}>
-                    Cashew
-                  </Button>
-                </div>
-              </SettingsRow>
-
-              {/* Danger Zone Row */}
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 px-5 py-4 transition-colors hover:bg-destructive/5 bg-destructive/[0.01]">
-                <div className="flex items-start gap-4">
-                  <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-destructive/10 text-destructive">
-                    <Trash2 className="h-4 w-4" />
-                  </div>
+            {/* WebGPU Status and download progress row */}
+            {inferenceBackend === "webgpu" && (
+              <div className="px-5 py-4 bg-muted/5 border-t border-border/10 space-y-3">
+                <div className="flex items-center justify-between gap-4">
                   <div className="space-y-0.5">
-                    <div className="text-sm font-medium tracking-tight text-destructive">Danger Zone: Reset App</div>
-                    <div className="text-xs text-muted-foreground max-w-md">
-                      Permanently delete all transactions, budgets, and categories. This cannot be undone.
+                    <div className="text-sm font-medium tracking-tight">Gemma 4 E2B Model</div>
+                    <div className="text-xs text-muted-foreground">
+                      ~1.2 GB file. Runs entirely in your browser using your GPU. Cached after downloading.
                     </div>
                   </div>
+                  <div>
+                    {modelStatus === "ready" ? (
+                      <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-500 bg-emerald-500/10 px-2.5 py-1 rounded-full">
+                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                        Ready
+                      </span>
+                    ) : modelStatus === "downloading" ? (
+                      <span className="text-xs font-semibold text-primary">{downloadProgress}%</span>
+                    ) : (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        className="h-8 px-3"
+                        onClick={handlePreDownload}
+                      >
+                        <Download className="mr-1.5 h-3.5 w-3.5" />
+                        Download Model
+                      </Button>
+                    )}
+                  </div>
                 </div>
-                <div className="flex shrink-0 items-center gap-2 self-start sm:self-auto">
-                  <Button variant="destructive" size="sm" className="h-8 px-4" onClick={handleClearData}>
-                    Clear All Data
-                  </Button>
+
+                {modelStatus === "downloading" && (
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-border/40" role="progressbar" aria-valuenow={downloadProgress} aria-valuemin={0} aria-valuemax={100}>
+                    <div
+                      className="h-full rounded-full bg-primary transition-all duration-300"
+                      style={{ width: `${downloadProgress}%` }}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Ollama Configuration fields row */}
+            {inferenceBackend === "ollama" && (
+              <div className="px-5 py-5 bg-muted/5 border-t border-border/10">
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <Label className="text-xs font-semibold text-muted-foreground">Ollama Server URL</Label>
+                    <Input
+                      className="h-9 bg-background/20 border-border/40"
+                      defaultValue={localStorage.getItem("ollamaUrl") || "http://localhost:11434"}
+                      onBlur={(e) => {
+                        localStorage.setItem("ollamaUrl", e.target.value);
+                        toast.success("Ollama URL saved");
+                      }}
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label className="text-xs font-semibold text-muted-foreground">Model Name</Label>
+                    <Input
+                      className="h-9 bg-background/20 border-border/40"
+                      defaultValue={localStorage.getItem("ollamaModel") || "gemma4"}
+                      onBlur={(e) => {
+                        localStorage.setItem("ollamaModel", e.target.value);
+                        toast.success("Model saved");
+                      }}
+                    />
+                  </div>
                 </div>
               </div>
-            </SettingsCard>
-          </section>
+            )}
+          </SettingsCard>
+        </section>
 
-          {/* Section: Help & Support */}
-          <section id="help" className="space-y-6 scroll-mt-28">
-            <SettingsCard title="Help & Support" description="Learn how to use Budgetzilla or read our best tips.">
-              <div className="p-5 space-y-6">
-                {/* Learning topics */}
-                <div className="space-y-3">
-                  <div className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Guides</div>
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                    <HelpTopicCard title="Transactions" description="Log & manage spending." icon={<Receipt className="h-4 w-4" />} />
-                    <HelpTopicCard title="Categories" description="Organize your money." icon={<Tags className="h-4 w-4" />} />
-                    <HelpTopicCard title="Budgets" description="Stay on track easily." icon={<Target className="h-4 w-4" />} />
+        {/* Section: Cloud Sync */}
+        <section id="sync">
+          <GoogleDriveSyncCard status={driveStatus} isLoading={isDriveLoading} />
+        </section>
+
+        {/* Section: Data & Backup */}
+        <section id="data">
+          <SettingsCard title="Data & Backup" description="Import data from other apps, export your transactions, or reset the app.">
+            {/* Export Row */}
+            <SettingsRow
+              icon={<Download className="h-4 w-4" />}
+              title="Export Data"
+              description="Download your full transaction history to your device."
+            >
+              <div className="flex flex-wrap gap-2">
+                <Button variant="secondary" size="sm" className="h-8 px-3" onClick={handleExportXLSX} disabled={isExporting}>
+                  <FileSpreadsheet className="mr-1.5 h-3.5 w-3.5" /> Excel
+                </Button>
+                <Button variant="secondary" size="sm" className="h-8 px-3" onClick={handleExportCSV} disabled={isExporting}>
+                  <Download className="mr-1.5 h-3.5 w-3.5" /> CSV
+                </Button>
+              </div>
+            </SettingsRow>
+
+            {/* Import Row */}
+            <SettingsRow
+              icon={<Upload className="h-4 w-4" />}
+              title="Import Data"
+              description="Import historical transactions from Excel or Cashew format."
+            >
+              <input ref={fileInputRef} type="file" accept=".csv" onChange={handleFileChange} className="hidden" />
+              <input ref={xlsxInputRef} type="file" accept=".xlsx" onChange={handleXLSXFileChange} className="hidden" />
+              <input ref={spreadsheetInputRef} type="file" accept=".csv" onChange={handleSpreadsheetFileChange} className="hidden" />
+              <div className="flex flex-wrap gap-2">
+                <Button variant="secondary" size="sm" className="h-8 px-3" onClick={handleImportXLSXClick} disabled={isImportingXLSX}>
+                  Excel
+                </Button>
+                <Button variant="secondary" size="sm" className="h-8 px-3" onClick={handleImportClick} disabled={isImporting}>
+                  Cashew
+                </Button>
+              </div>
+            </SettingsRow>
+
+            {/* Danger Zone Row */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 px-5 py-4 transition-colors hover:bg-destructive/5 bg-destructive/[0.01]">
+              <div className="flex items-start gap-4">
+                <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-destructive/10 text-destructive">
+                  <Trash2 className="h-4 w-4" />
+                </div>
+                <div className="space-y-0.5">
+                  <div className="text-sm font-medium tracking-tight text-destructive">Danger Zone: Reset App</div>
+                  <div className="text-xs text-muted-foreground max-w-md">
+                    Permanently delete all transactions, budgets, and categories. This cannot be undone.
                   </div>
                 </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-2 self-start sm:self-auto">
+                <Button variant="destructive" size="sm" className="h-8 px-4" onClick={handleClearData}>
+                  Clear All Data
+                </Button>
+              </div>
+            </div>
+          </SettingsCard>
+        </section>
 
-                <hr className="border-border/30" />
+        {/* Section: Help & Support */}
+        <section id="help" className="min-h-[calc(100svh-var(--titlebar-height)-12rem)] space-y-6">
+          <SettingsCard title="Help & Support" description="Learn how to use Budgetzilla or read our best tips.">
+            <div className="p-5 space-y-6">
+              {/* Learning topics */}
+              <div className="space-y-3">
+                <div className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Guides</div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <HelpTopicCard title="Transactions" description="Log & manage spending." icon={<Receipt className="h-4 w-4" />} />
+                  <HelpTopicCard title="Categories" description="Organize your money." icon={<Tags className="h-4 w-4" />} />
+                  <HelpTopicCard title="Budgets" description="Stay on track easily." icon={<Target className="h-4 w-4" />} />
+                </div>
+              </div>
 
-                {/* Tips */}
-                <div className="space-y-4">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-muted-foreground uppercase tracking-wider">
-                    <Lightbulb className="h-4 w-4 text-amber-500" />
-                    <span>Quick Tips</span>
+              <hr className="border-border/30" />
+
+              {/* Tips */}
+              <div className="space-y-4">
+                <div className="flex items-center gap-2 text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+                  <Lightbulb className="h-4 w-4 text-amber-500" />
+                  <span>Quick Tips</span>
+                </div>
+
+                <div className="space-y-3.5 pl-1">
+                  <div className="flex gap-3 text-xs">
+                    <div className="h-5 w-5 rounded-full bg-amber-500/10 text-amber-500 flex items-center justify-center shrink-0 font-semibold text-[10px]">1</div>
+                    <div className="text-muted-foreground mt-0.5 leading-snug">
+                      <strong className="text-foreground">Hierarchical Categories:</strong> Drag and drop categories in the categories manager to organize them hierarchically.
+                    </div>
                   </div>
-                  
-                  <div className="space-y-3.5 pl-1">
-                    <div className="flex gap-3 text-xs">
-                      <div className="h-5 w-5 rounded-full bg-amber-500/10 text-amber-500 flex items-center justify-center shrink-0 font-semibold text-[10px]">1</div>
-                      <div className="text-muted-foreground mt-0.5 leading-snug">
-                        <strong className="text-foreground">Hierarchical Categories:</strong> Drag and drop categories in the categories manager to organize them hierarchically.
-                      </div>
+                  <div className="flex gap-3 text-xs">
+                    <div className="h-5 w-5 rounded-full bg-amber-500/10 text-amber-500 flex items-center justify-center shrink-0 font-semibold text-[10px]">2</div>
+                    <div className="text-muted-foreground mt-0.5 leading-snug">
+                      <strong className="text-foreground">AI Intelligence:</strong> Ask questions about your financial history in natural language via the AI Chat sidebar.
                     </div>
-                    <div className="flex gap-3 text-xs">
-                      <div className="h-5 w-5 rounded-full bg-amber-500/10 text-amber-500 flex items-center justify-center shrink-0 font-semibold text-[10px]">2</div>
-                      <div className="text-muted-foreground mt-0.5 leading-snug">
-                        <strong className="text-foreground">AI Intelligence:</strong> Ask questions about your financial history in natural language via the AI Chat sidebar.
-                      </div>
-                    </div>
-                    <div className="flex gap-3 text-xs">
-                      <div className="h-5 w-5 rounded-full bg-amber-500/10 text-amber-500 flex items-center justify-center shrink-0 font-semibold text-[10px]">3</div>
-                      <div className="text-muted-foreground mt-0.5 leading-snug">
-                        <strong className="text-foreground">Automatic Sync:</strong> Enable Google Drive Sync to automatically sync data across all your client devices.
-                      </div>
+                  </div>
+                  <div className="flex gap-3 text-xs">
+                    <div className="h-5 w-5 rounded-full bg-amber-500/10 text-amber-500 flex items-center justify-center shrink-0 font-semibold text-[10px]">3</div>
+                    <div className="text-muted-foreground mt-0.5 leading-snug">
+                      <strong className="text-foreground">Automatic Sync:</strong> Enable Google Drive Sync to automatically sync data across all your client devices.
                     </div>
                   </div>
                 </div>
               </div>
-            </SettingsCard>
-          </section>
-        </div>
+            </div>
+          </SettingsCard>
+        </section>
       </div>
     </div>
   );
