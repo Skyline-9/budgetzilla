@@ -23,8 +23,7 @@ import {
 } from "lucide-react";
 import { isWebGpuAvailable, ensureModelLoaded, isModelLoaded, type ModelStatus } from "@/services/webgpuInference";
 import type { InferenceBackend } from "@/services/localAiParser";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { formatDistanceStrict } from "date-fns";
+import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { GOOGLE_CLIENT_ID } from "@/api/config";
 import { useDriveStatusQuery, useSmartSyncMutation, driveQk } from "@/api/queries";
@@ -39,25 +38,15 @@ import { useConfirmDialog } from "@/hooks/useConfirmDialog";
 import { useTheme } from "@/providers/ThemeProvider";
 import { getCurrency, setCurrency } from "@/lib/format";
 import { clearAllData } from "@/db/schema";
-import { execSQL } from "@/db/sqlite";
 import { cn } from "@/lib/cn";
-import type { DriveStatus } from "@/types/drive";
 
-const settingsSections = ["preferences", "ai", "sync", "data", "help"];
-
-async function getDatabaseSize() {
-  const [[bytes]] = await execSQL(
-    "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()",
-  );
-  const size = Number(bytes);
-  const unit = size >= 1e9 ? "gigabyte" : size >= 1e6 ? "megabyte" : "kilobyte";
-  const divisor = size >= 1e9 ? 1e9 : size >= 1e6 ? 1e6 : 1e3;
-  return new Intl.NumberFormat(undefined, {
-    style: "unit",
-    unit,
-    maximumFractionDigits: 1,
-  }).format(size / divisor);
-}
+const settingsTabs = [
+  { id: "preferences", label: "Preferences", icon: SlidersHorizontal },
+  { id: "ai", label: "AI Engine", icon: ScanLine },
+  { id: "sync", label: "Sync", icon: RefreshCw },
+  { id: "data", label: "Data & Backup", icon: Archive },
+  { id: "help", label: "Help", icon: LifeBuoy },
+];
 
 interface SettingsCardProps {
   title: string;
@@ -120,8 +109,9 @@ function SettingsRow({
   );
 }
 
-function GoogleDriveSyncCard({ status, isLoading }: { status?: DriveStatus; isLoading: boolean }) {
+function GoogleDriveSyncCard() {
   const queryClient = useQueryClient();
+  const { data: status, isLoading } = useDriveStatusQuery();
   const { mutate: syncNow, isPending: isSyncing } = useSmartSyncMutation();
   const [isConnecting, setIsConnecting] = React.useState(false);
   const [isDisconnecting, setIsDisconnecting] = React.useState(false);
@@ -228,22 +218,6 @@ export function SettingsPage() {
   const { theme, toggleTheme } = useTheme();
   const queryClient = useQueryClient();
   const { confirm } = useConfirmDialog();
-  const { data: driveStatus, isLoading: isDriveLoading, isError: isDriveError } = useDriveStatusQuery();
-  const databaseSize = useQuery({
-    queryKey: ["settings", "databaseSize"],
-    queryFn: getDatabaseSize,
-    refetchInterval: 30_000,
-  });
-  const [now, setNow] = React.useState(() => Date.now());
-  const lastSync = driveStatus?.last_sync_at ? Date.parse(driveStatus.last_sync_at) : NaN;
-
-  React.useEffect(() => {
-    if (!Number.isFinite(lastSync)) return;
-    const updateTime = () => setNow(Date.now());
-    updateTime();
-    const interval = window.setInterval(updateTime, 30_000);
-    return () => window.clearInterval(interval);
-  }, [lastSync]);
   const [currency, setCurrencyState] = React.useState(() => getCurrency());
   const [isExporting, setIsExporting] = React.useState(false);
   const [isImporting, setIsImporting] = React.useState(false);
@@ -435,7 +409,7 @@ export function SettingsPage() {
   React.useEffect(() => {
     const nav = navRef.current;
     if (!nav) return;
-    const sections = settingsSections.map((id) => document.getElementById(id)).reverse();
+    const sections = settingsTabs.map(({ id }) => document.getElementById(id)).reverse();
     const updateActiveSection = () => {
       const edge = nav.getBoundingClientRect().bottom + 24;
       const current = sections.find((section) => section && section.getBoundingClientRect().top <= edge);
@@ -470,28 +444,6 @@ export function SettingsPage() {
     setActiveSection(id);
   };
 
-  let syncStatus = "Off";
-  if (isDriveLoading) {
-    syncStatus = "Checking…";
-  } else if (isDriveError) {
-    syncStatus = "Unavailable";
-  } else if (driveStatus?.connected) {
-    syncStatus = "Never synced";
-    if (Number.isFinite(lastSync)) {
-      syncStatus = now - lastSync < 60_000
-        ? "Synced just now"
-        : `Synced ${formatDistanceStrict(lastSync, now, { addSuffix: true, roundingMethod: "floor" })}`;
-    }
-  }
-
-  const tabs = [
-    { id: "preferences", label: "Preferences", icon: SlidersHorizontal, status: theme === "dark" ? "Dark" : "Light" },
-    { id: "ai", label: "AI Engine", icon: ScanLine, status: inferenceBackend === "webgpu" ? "Gemma 4 E2B" : "Ollama" },
-    { id: "sync", label: "Sync", icon: RefreshCw, status: syncStatus },
-    { id: "data", label: "Data & Backup", icon: Archive, status: databaseSize.data ?? (databaseSize.isError ? "Unavailable" : undefined) },
-    { id: "help", label: "Help", icon: LifeBuoy },
-  ];
-
   return (
     <div className="settings-page mx-auto max-w-5xl pb-20">
       <header className="space-y-1.5 pb-3 pt-1 sm:pb-4">
@@ -505,7 +457,7 @@ export function SettingsPage() {
         className="sticky top-[calc(var(--titlebar-height)+3.75rem+1px)] z-10 overflow-x-auto bg-background [scrollbar-width:thin]"
       >
         <ul className="flex w-max min-w-full items-stretch gap-5 border-b border-border/65 sm:gap-7">
-          {tabs.map(({ id, label, icon: Icon, status }) => (
+          {settingsTabs.map(({ id, label, icon: Icon }) => (
             <li key={id} className="flex shrink-0">
               <button
                 type="button"
@@ -513,7 +465,7 @@ export function SettingsPage() {
                 aria-current={activeSection === id ? "location" : undefined}
                 onClick={() => scrollToSection(id)}
                 className={cn(
-                  "relative grid min-h-[58px] grid-cols-[auto_1fr] content-start items-center gap-x-2 gap-y-0.5 whitespace-nowrap px-1.5 pb-2.5 pt-2 text-left text-sm",
+                  "relative flex min-h-[44px] items-center gap-2 whitespace-nowrap px-1.5 text-left text-sm",
                   "focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring",
                   activeSection === id
                     ? "font-semibold text-foreground after:absolute after:inset-x-0 after:bottom-0 after:h-0.5 after:bg-amber-600 dark:after:bg-amber-400"
@@ -522,7 +474,6 @@ export function SettingsPage() {
               >
                 <Icon className="size-3.5" aria-hidden="true" />
                 <span>{label}</span>
-                {status && <span className="col-start-2 max-w-36 truncate text-xs font-normal tabular-nums text-muted-foreground" title={status}>{status}</span>}
               </button>
             </li>
           ))}
@@ -673,7 +624,7 @@ export function SettingsPage() {
 
         {/* Section: Cloud Sync */}
         <section id="sync">
-          <GoogleDriveSyncCard status={driveStatus} isLoading={isDriveLoading} />
+          <GoogleDriveSyncCard />
         </section>
 
         {/* Section: Data & Backup */}
